@@ -1,0 +1,112 @@
+name: AM62D lab validation
+on:
+  schedule:
+    - cron: '22 20 * * *'
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful SDK workflow run ID from the fork
+        required: true
+      commit:
+        description: Reviewed full commit SHA from the fork
+        required: true
+permissions:
+  contents: read
+jobs:
+  revision:
+    if: github.event.repository.private
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.select.outputs.sha }}
+      run_id: ${{ steps.select.outputs.run_id }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.commit }}
+          RUN_ID: ${{ inputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            result=$(gh api 'repos/vishu13285/rpmsg-dma-test/actions/workflows/sdk.yml/runs?branch=main&event=push&status=success&per_page=1')
+            SHA=$(jq -er '.workflow_runs[0].head_sha' <<<"$result")
+            RUN_ID=$(jq -er '.workflow_runs[0].id' <<<"$result")
+          fi
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+  board:
+    needs: revision
+    if: github.event.repository.private
+    runs-on: [self-hosted, am62d-lab]
+    timeout-minutes: 30
+    concurrency: am62d-evm
+    env:
+      SOURCE_REPO: vishu13285/rpmsg-dma-test
+      SOURCE_SHA: ${{ needs.revision.outputs.sha }}
+      SDK_RUN: ${{ needs.revision.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify build provenance and install on dedicated EVM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$SDK_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$SOURCE_REPO/actions/runs/$SDK_RUN" | jq -e --arg sha "$SOURCE_SHA" \
+            '.conclusion == "success" and .head_sha == $sha and .path == ".github/workflows/sdk.yml" and .event == "push"'
+          gh run download "$SDK_RUN" -R "$SOURCE_REPO" -n am62d-package -D "$RUNNER_TEMP/pkg-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cd "$RUNNER_TEMP/pkg-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          sha256sum -c SHA256SUMS
+          grep -Fx "commit=$SOURCE_SHA" manifest.txt
+          ssh -o BatchMode=yes am62d-ci 'sudo -n tar -xzf - -C /' < rpmsg-dma-aarch64.tar.gz
+      - name: FFT, GCRN and classification regression
+        shell: bash
+        run: |
+          set -eo pipefail
+          ssh -o BatchMode=yes am62d-ci 'set -a; . /etc/rpmsg-ci.env; exec bash -s' < ci/board-test.sh | tee board.log
+      - name: Summarize board measurements
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f board.log ]]; then
+            printf 'Commit %s, SDK run %s\n\n' "$SOURCE_SHA" "$SDK_RUN" >> "$GITHUB_STEP_SUMMARY"
+            grep -Ei 'C7x Load|Cycle Count|DDR Throughput|total=|RMSE|inference time|processing time' board.log >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: board-results
+          path: board.log
+          if-no-files-found: warn
+  yocto:
+    needs: revision
+    if: github.event.repository.private
+    runs-on: [self-hosted, am62d-yocto]
+    timeout-minutes: 240
+    concurrency: am62d-yocto
+    env:
+      SOURCE_SHA: ${{ needs.revision.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: vishu13285/rpmsg-dma-test
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build recipe and integrate into the SDK image
+        shell: bash
+        run: |
+          set -eo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          src=$PWD
+          source /opt/ti-ci/yocto-env
+          conf=$(mktemp --suffix=.conf)
+          trap 'rm -f "$conf"' EXIT
+          printf 'INHERIT += "externalsrc"\nEXTERNALSRC:pn-%s = "%s"\nIMAGE_INSTALL:append = " %s"\n' "$RPMSG_RECIPE" "$src" "$RPMSG_RECIPE" > "$conf"
+          bitbake -R "$conf" "$RPMSG_RECIPE" "$AM62D_IMAGE"
