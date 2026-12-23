@@ -39,7 +39,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential cmake ninja-build autoconf automake libtool pkg-config libasound2-dev libsndfile1-dev libfftw3-dev
+          sudo apt-get install -y build-essential cmake ninja-build autoconf automake libtool pkg-config libasound2-dev libsndfile1-dev libfftw3-dev libjson-c-dev
       - name: Build TI RPMsg Char
         env:
           TI_RPMSG_CHAR_REV: 057b1a249261e26d00c501b59646957160ec815b
@@ -52,55 +52,24 @@ jobs:
           make -j2
           sudo make install
           sudo ldconfig
-      - name: Locate TI TVM wheel in the checkout
-        id: tvm
-        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: arm64
+      - name: Install TI TVM 3.0.0 for AM62D
         run: |
-          mapfile -d '' wheels < <(find . -type f -iname '*tvm*.whl' -print0)
-          case ${#wheels[@]} in
-            0) echo "Edge AI build skipped: no TVM wheel in this checkout." >> "$GITHUB_STEP_SUMMARY" ;;
-            1) echo "wheel=${wheels[0]}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::Multiple TVM wheels found. Select the intended target wheel."; exit 1 ;;
-          esac
-      - name: Install TVM and locate the Arm64 development files
-        if: steps.tvm.outputs.wheel != ''
-        env:
-          TVM_WHEEL: ${{ steps.tvm.outputs.wheel }}
+          python -m pip install --no-deps --disable-pip-version-check \
+            'https://software-dl.ti.com/mctools/esd/tvm/c7x/am62d/12_2/ti_tvm_am62x-3.0.0-cp314-cp314-linux_aarch64.whl'
+      - name: Export installed TVM development paths
         run: |
-          sudo apt-get install -y python3-venv libjson-c-dev
-          python3 -m venv "$RUNNER_TEMP/tvm-venv"
-          py="$RUNNER_TEMP/tvm-venv/bin/python"
-          "$py" -m pip install --no-deps "$TVM_WHEEL"
-          "$py" - <<'PY' >> "$GITHUB_ENV"
-          import sysconfig
-          from pathlib import Path
-          from struct import unpack_from
-          package = Path(sysconfig.get_path("platlib")) / "tvm"
-          headers = list(package.rglob("include/tvm/runtime/module.h"))
-          if len(headers) != 1:
-              raise SystemExit(f"Expected one TVM C++ header tree, found {headers}")
-          root = headers[0].parents[3]
-          def is_arm64(path):
-              with path.open("rb") as f:
-                  h = f.read(20)
-              return len(h) == 20 and h[:6] == b"\x7fELF\x02\x01" and unpack_from("<H", h, 18)[0] == 183
-          libs = sorted({p.resolve() for p in package.rglob("libtvm_runtime.so") if is_arm64(p)})
-          if len(libs) != 1:
-              raise SystemExit(f"Expected one AArch64 libtvm_runtime.so, found {libs}")
-          print(f"NEO_TVM_PATH={root}")
-          print(f"TVM_RUNTIME_LIB={libs[0]}")
-          PY
-      - name: Compile the shared library and DSP examples
+          python ci/tvm-wheel-env.py >> "$GITHUB_ENV"
+      - name: Build the library, DSP examples and Edge AI applications
         run: |
-          edge=(-DBUILD_EDGE_AI_EXAMPLE=OFF)
-          if [[ -n "${NEO_TVM_PATH:-}" ]]; then
-            edge=(-DBUILD_EDGE_AI_EXAMPLE=ON "-DTVM_ROOT=$NEO_TVM_PATH" "-DTVM_RUNTIME_LIB=$TVM_RUNTIME_LIB")
-            echo "TVM headers: $NEO_TVM_PATH/include"
-            echo "TVM runtime: $TVM_RUNTIME_LIB"
-          fi
+          printf 'TVM headers: %s\nTVM runtime: %s\n' "$NEO_TVM_PATH/include" "$TVM_RUNTIME_LIB"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
-            "${edge[@]}"
+            -DBUILD_EDGE_AI_EXAMPLE=ON -DTVM_ROOT="$NEO_TVM_PATH" \
+            -DTVM_RUNTIME_LIB="$TVM_RUNTIME_LIB"
           cmake --build build --parallel 2
       - name: Stage installation and verify Arm64 binaries
         run: |
@@ -108,13 +77,8 @@ jobs:
           cmake --install build
           lib="$DESTDIR/usr/lib/libti_rpmsg_dma.so"
           readelf -h "$lib" | grep -F AArch64
-          export LD_LIBRARY_PATH="$DESTDIR/usr/lib"
-          apps=(rpmsg_audio_offload_example rpmsg_2dfft_example rpmsg_sigchain_biquad_example)
-          if [[ -n "${TVM_RUNTIME_LIB:-}" ]]; then
-            apps+=(rpmsg_inference_example tvm_model_daemon)
-            export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$(dirname "$TVM_RUNTIME_LIB")"
-          fi
-          for app in "${apps[@]}"; do
+          export LD_LIBRARY_PATH="$DESTDIR/usr/lib:$(dirname "$TVM_RUNTIME_LIB")"
+          for app in rpmsg_audio_offload_example rpmsg_2dfft_example rpmsg_sigchain_biquad_example rpmsg_inference_example tvm_model_daemon; do
             bin="$DESTDIR/usr/bin/$app"
             test -x "$bin"
             readelf -h "$bin" | grep -F AArch64
@@ -127,4 +91,4 @@ jobs:
           C
           cc -Wall -Werror "$RUNNER_TEMP/consumer.c" -I"$DESTDIR/usr/include" \
             -L"$DESTDIR/usr/lib" -lti_rpmsg_dma -o "$RUNNER_TEMP/consumer"
-          echo "Arm64 library, three DSP examples and external consumer built successfully." >> "$GITHUB_STEP_SUMMARY"
+          echo "Arm64 library, three DSP examples, Edge AI runner, TVM daemon and external consumer built successfully." >> "$GITHUB_STEP_SUMMARY"
