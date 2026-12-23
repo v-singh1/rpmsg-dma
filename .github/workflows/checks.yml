@@ -27,3 +27,68 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y cppcheck
           cppcheck --quiet --error-exitcode=1 -j2 library/src example/*/src
+
+  build-arm64:
+    name: Build and link on Arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential cmake ninja-build autoconf automake libtool pkg-config libasound2-dev libsndfile1-dev libfftw3-dev libjson-c-dev
+      - name: Build TI RPMsg Char
+        env:
+          TI_RPMSG_CHAR_REV: 057b1a249261e26d00c501b59646957160ec815b
+        run: |
+          git clone https://git.ti.com/git/rpmsg/ti-rpmsg-char.git "$RUNNER_TEMP/ti-rpmsg-char"
+          cd "$RUNNER_TEMP/ti-rpmsg-char"
+          git checkout --detach "$TI_RPMSG_CHAR_REV"
+          autoreconf -fi
+          ./configure --prefix=/usr/local
+          make -j2
+          sudo make install
+          sudo ldconfig
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: arm64
+      - name: Install TI TVM 3.0.0 for AM62D
+        run: |
+          python -m pip install --no-deps --disable-pip-version-check \
+            'https://software-dl.ti.com/mctools/esd/tvm/c7x/am62d/12_2/ti_tvm_am62x-3.0.0-cp314-cp314-linux_aarch64.whl'
+      - name: Export installed TVM development paths
+        run: |
+          python ci/tvm-wheel-env.py >> "$GITHUB_ENV"
+      - name: Build the library, DSP examples and Edge AI applications
+        run: |
+          printf 'TVM headers: %s\nTVM runtime: %s\n' "$NEO_TVM_PATH/include" "$TVM_RUNTIME_LIB"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_EDGE_AI_EXAMPLE=ON -DTVM_ROOT="$NEO_TVM_PATH" \
+            -DTVM_RUNTIME_LIB="$TVM_RUNTIME_LIB"
+          cmake --build build --parallel 2
+      - name: Stage installation and verify Arm64 binaries
+        run: |
+          export DESTDIR="$RUNNER_TEMP/rpmsg-stage"
+          cmake --install build
+          lib="$DESTDIR/usr/lib/libti_rpmsg_dma.so"
+          readelf -h "$lib" | grep -F AArch64
+          export LD_LIBRARY_PATH="$DESTDIR/usr/lib:$(dirname "$TVM_RUNTIME_LIB")"
+          for app in rpmsg_audio_offload_example rpmsg_2dfft_example rpmsg_sigchain_biquad_example rpmsg_inference_example tvm_model_daemon; do
+            bin="$DESTDIR/usr/bin/$app"
+            test -x "$bin"
+            readelf -h "$bin" | grep -F AArch64
+            ldd -r "$bin" | tee "$RUNNER_TEMP/$app.ldd"
+            if grep -E 'not found|undefined symbol' "$RUNNER_TEMP/$app.ldd"; then exit 1; fi
+          done
+          cat > "$RUNNER_TEMP/consumer.c" <<'C'
+          #include <rpmsg.h>
+          int main(void) { return init_rpmsg(0, 0); }
+          C
+          cc -Wall -Werror "$RUNNER_TEMP/consumer.c" -I"$DESTDIR/usr/include" \
+            -L"$DESTDIR/usr/lib" -lti_rpmsg_dma -o "$RUNNER_TEMP/consumer"
+          echo "Arm64 library, three DSP examples, Edge AI runner, TVM daemon and external consumer built successfully." >> "$GITHUB_STEP_SUMMARY"
