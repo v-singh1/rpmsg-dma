@@ -27,3 +27,55 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y cppcheck
           cppcheck --quiet --error-exitcode=1 -j2 library/src example/*/src
+
+  build-arm64:
+    name: Build and link on Arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential cmake ninja-build autoconf automake libtool pkg-config libasound2-dev libsndfile1-dev libfftw3-dev
+      - name: Build TI RPMsg Char
+        env:
+          TI_RPMSG_CHAR_REV: 057b1a249261e26d00c501b59646957160ec815b
+        run: |
+          git clone https://git.ti.com/git/rpmsg/ti-rpmsg-char.git "$RUNNER_TEMP/ti-rpmsg-char"
+          cd "$RUNNER_TEMP/ti-rpmsg-char"
+          git checkout --detach "$TI_RPMSG_CHAR_REV"
+          autoreconf -fi
+          ./configure --prefix=/usr/local
+          make -j2
+          sudo make install
+          sudo ldconfig
+      - name: Compile the shared library and DSP examples
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_EDGE_AI_EXAMPLE=OFF
+          cmake --build build --parallel 2
+      - name: Stage installation and verify Arm64 binaries
+        run: |
+          export DESTDIR="$RUNNER_TEMP/rpmsg-stage"
+          cmake --install build
+          lib="$DESTDIR/usr/lib/libti_rpmsg_dma.so"
+          readelf -h "$lib" | grep -F AArch64
+          export LD_LIBRARY_PATH="$DESTDIR/usr/lib"
+          for app in rpmsg_audio_offload_example rpmsg_2dfft_example rpmsg_sigchain_biquad_example; do
+            bin="$DESTDIR/usr/bin/$app"
+            test -x "$bin"
+            readelf -h "$bin" | grep -F AArch64
+            ldd -r "$bin" | tee "$RUNNER_TEMP/$app.ldd"
+            if grep -E 'not found|undefined symbol' "$RUNNER_TEMP/$app.ldd"; then exit 1; fi
+          done
+          cat > "$RUNNER_TEMP/consumer.c" <<'C'
+          #include <rpmsg.h>
+          int main(void) { return init_rpmsg(0, 0); }
+          C
+          cc -Wall -Werror "$RUNNER_TEMP/consumer.c" -I"$DESTDIR/usr/include" \
+            -L"$DESTDIR/usr/lib" -lti_rpmsg_dma -o "$RUNNER_TEMP/consumer"
+          echo "Arm64 library, three DSP examples and external consumer built successfully." >> "$GITHUB_STEP_SUMMARY"
